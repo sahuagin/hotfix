@@ -1,14 +1,18 @@
 use crate::common::actions::when;
 use crate::common::assertions::{assert_msg_type, then};
 use crate::common::cleanup::finally;
+use crate::common::fakes::FakeApplication;
 use crate::common::setup::{
-    LOGON_TIMEOUT, given_a_connected_session, given_a_connected_session_with_store,
+    LOGON_TIMEOUT, given_a_connected_session, given_a_connected_session_with_app,
+    given_a_connected_session_with_store,
 };
 use crate::common::test_messages::TestMessage;
 use hotfix::session::Status;
 use hotfix::store::MessageStore;
 use hotfix::store::in_memory::InMemoryMessageStore;
 use hotfix_message::fix44::MsgType;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Tests successful FIX session establishment via logon message exchange.
@@ -91,10 +95,17 @@ async fn test_logon_response_with_sequence_number_too_low() {
 /// Tests the scenario where the counterparty's logon response has a higher sequence number than expected.
 ///
 /// This simulates a scenario where our session has missed a message from the counterparty
-/// before the logon sequence completes.
+/// before the logon sequence completes. The Logon is still the logon: the application
+/// hears `on_logon` once, when it arrives, and not again when the resend completes
+/// (a venue's reply with 34=2 left the application waiting for ever, 2026-11-27).
 #[tokio::test]
 async fn test_logon_response_with_sequence_number_too_high() {
-    let (mut session, mut counterparty) = given_a_connected_session().await;
+    let logons = Arc::new(AtomicUsize::new(0));
+    let (message_tx, message_rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = FakeApplication::builder(message_tx)
+        .logon_counter(logons.clone())
+        .build();
+    let (mut session, mut counterparty) = given_a_connected_session_with_app(app, message_rx).await;
 
     // the counterparty previously sent an execution report which we missed
     let dummy_report = TestMessage::dummy_execution_report();
@@ -123,11 +134,22 @@ async fn test_logon_response_with_sequence_number_too_high() {
     then(&mut counterparty)
         .receives(|msg| assert_msg_type(msg, MsgType::ResendRequest))
         .await;
+    // the session was established by that Logon, before the gap was requested
+    assert_eq!(
+        logons.load(Ordering::SeqCst),
+        1,
+        "on_logon once the Logon arrived"
+    );
 
     // the counterparty then completes the resend sequence and the session transitions to Active
     when(&mut counterparty).resends_message(1).await; // the missed message is resent
     when(&mut counterparty).sends_gap_fill(2, 3).await; // the logon is gap filled
     then(&mut session).status_changes_to(Status::Active).await;
+    assert_eq!(
+        logons.load(Ordering::SeqCst),
+        1,
+        "no second on_logon when the resend completes"
+    );
 
     finally(&session, &mut counterparty).disconnect().await;
 }

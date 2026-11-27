@@ -29,14 +29,16 @@ pub(crate) struct AwaitingLogonState {
     pub(crate) logon_timeout: Option<Instant>,
 }
 
+fn is_logon(message: &Message) -> bool {
+    message
+        .header()
+        .get::<&str>(MSG_TYPE)
+        .is_ok_and(|t| t == Logon::MSG_TYPE)
+}
+
 impl AwaitingLogonState {
     pub(crate) fn pre_process_inbound(&self, message: Message) -> PreProcessDecision {
-        let is_logon = message
-            .header()
-            .get::<&str>(MSG_TYPE)
-            .is_ok_and(|t| t == Logon::MSG_TYPE);
-
-        if is_logon {
+        if is_logon(&message) {
             PreProcessDecision::Accept(message)
         } else {
             PreProcessDecision::Disconnect
@@ -48,6 +50,24 @@ impl AwaitingLogonState {
         ctx: &mut SessionCtx<A, S>,
         message: &Message,
     ) -> Result<TransitionResult, SessionOperationError> {
+        let heartbeat_interval = self.establish(ctx, message).await?;
+        ctx.store.increment_target_seq_number().await?;
+        Ok(TransitionResult::TransitionTo(SessionState::new_active(
+            self.writer.clone(),
+            heartbeat_interval,
+        )))
+    }
+
+    /// The peer's Logon establishes the session: an acceptor answers it, and the
+    /// application hears `on_logon`. Returns the heartbeat interval the session
+    /// runs on from here. Sequence accounting is the caller's: a Logon in
+    /// sequence is counted, one above the expected number is covered by the
+    /// resend it triggers.
+    async fn establish<A: Application, S: MessageStore>(
+        &self,
+        ctx: &mut SessionCtx<A, S>,
+        message: &Message,
+    ) -> Result<u64, SessionOperationError> {
         // The logon asymmetry lives here. An acceptor answers the peer's
         // Logon before going Active: per spec it adopts the initiator's
         // HeartBtInt(108), and a 141=Y request is acknowledged with 141=Y
@@ -77,11 +97,7 @@ impl AwaitingLogonState {
             .with_send_context("logon reply")?;
         }
         ctx.application.on_logon().await;
-        ctx.store.increment_target_seq_number().await?;
-        Ok(TransitionResult::TransitionTo(SessionState::new_active(
-            self.writer.clone(),
-            heartbeat_interval,
-        )))
+        Ok(heartbeat_interval)
     }
 
     pub(crate) async fn handle_verification_issue<A: Application, S: MessageStore>(
@@ -94,6 +110,16 @@ impl AwaitingLogonState {
             VerificationOutcome::Ok => Ok(VerificationResult::Passed),
             VerificationOutcome::Handled(result) => Ok(VerificationResult::Issue(result)),
             VerificationOutcome::SequenceGap { expected, actual } => {
+                // A Logon above the expected MsgSeqNum is still the logon (FIX
+                // session rules: process it, then request the gap). The session
+                // is established here, before the ResendRequest goes out;
+                // AwaitingResend goes Active on its own once the gap is filled,
+                // and the resend accounts for the Logon's own number. Without
+                // this the Logon fell through: the engine reached Active by way
+                // of the resend and the application never heard `on_logon`.
+                if is_logon(message) {
+                    self.establish(ctx, message).await?;
+                }
                 debug!(
                     "we are behind target (ours: {expected}, theirs: {actual}), requesting resend."
                 );
